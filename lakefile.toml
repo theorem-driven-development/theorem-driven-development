@@ -1,0 +1,46 @@
+name = "valid"
+defaultTargets = ["Bridge", "demos", "active_learning", "adam", "forward_gradient", "rotated_mnist", "joint_sampling"]
+
+# Mathlib: the real numbers and analysis, for each demo's `Spec.lean` and proofs.
+# Its tag matches ./lean-toolchain: change them together.
+[[require]]
+name = "mathlib"
+scope = "leanprover-community"
+rev = "v4.34.0"
+
+# `bridge/Bridge.lean`, shared by every demo: the operations a method may use on its
+# numbers, and the Lean end of the pipe to Python.
+[[lean_lib]]
+name = "Bridge"
+srcDir = "bridge"
+
+# Every Lean file under demos/, one folder per demo: `Spec.lean` (what is claimed),
+# `algorithm/Methods.lean` (the method, which runs), `algorithm/Export.lean` (the
+# executable that Python runs) and `proofs/` (the proof). Module names follow the
+# directories: `demos.adam.Spec`. The glob also enters hidden folders, so there must
+# be no nested Lake package (and no `.lake/`) under demos/.
+[[lean_lib]]
+name = "demos"
+globs = ["demos.+"]
+
+# One executable per demo, started by Python with `lake exe <name>`. They import no
+# Mathlib, so they build in seconds.
+[[lean_exe]]
+name = "active_learning"
+root = "demos.active_learning.algorithm.Export"
+
+[[lean_exe]]
+name = "adam"
+root = "demos.adam.algorithm.Export"
+
+[[lean_exe]]
+name = "forward_gradient"
+root = "demos.forward_gradient.algorithm.Export"
+
+[[lean_exe]]
+name = "rotated_mnist"
+root = "demos.rotated_mnist.algorithm.Export"
+
+[[lean_exe]]
+name = "joint_sampling"
+root = "demos.joint_sampling.algorithm.Export"

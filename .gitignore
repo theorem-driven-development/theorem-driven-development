@@ -1,0 +1,48 @@
+# Do not ignore: uv.lock, .python-version, lean-toolchain, lake-manifest.json
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+*.egg-info/
+build/
+dist/
+
+# Lean and Lake
+.lake/
+
+# Regenerable inputs
+demos/*/cache/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.npz
+# Small fixed datasets a demo needs are committed on purpose:
+!demos/rotated_mnist/mnist.npz
+
+# Compiled libraries: none belong in git (Lake puts its own build outputs under .lake/)
+*.so
+*.dylib
+*.dll
+
+# Secrets
+.env
+
+# Claude Code: personal settings and agents' worktrees
+.claude/settings.local.json
+.claude/worktrees/
+
+# Editors and OS
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*~
+
+# direnv (the Nix development shell in flake.nix)
+.direnv/

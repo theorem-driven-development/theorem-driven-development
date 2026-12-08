@@ -1,0 +1,71 @@
+[project]
+name = "lean-bridge"
+version = "0.1.0"
+description = "The Python end of the bridge: run a demo's Lean executable and exchange numbers with it over a pipe"
+requires-python = "==3.12.*"
+dependencies = ["numpy"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build]
+only-include = ["bridge/lean_bridge.py"]
+
+[tool.hatch.build.targets.wheel]
+sources = ["bridge"]
+
+[dependency-groups]
+dev = ["jupyter", "pyright[nodejs]", "pytest", "ruff"]
+demos = ["matplotlib", "pandas", "scikit-learn", "structured-data-models", "torch"]
+
+[tool.uv]
+default-groups = ["dev", "demos"]
+constraint-dependencies = ["torch==2.14.1"]
+
+# On Linux, torch comes from PyTorch's CUDA 12.6 index. Elsewhere it comes from PyPI.
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu126", marker = "sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes (unused imports, etc.)
+    "I",   # isort (import sorting)
+    "UP",  # pyupgrade (modernise syntax)
+    "B",   # bugbear (likely bugs)
+    "SIM", # simplify
+    "NPY", # numpy-specific rules
+]
+ignore = ["E501"] # line-too-long — ruff format handles this
+
+[tool.ruff.lint.per-file-ignores]
+"__init__.py" = ["F401"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["lean_bridge", "support"]
+
+[tool.pytest.ini_options]
+# Each test file is imported by its full name from the repository root
+# (demos.<demo>.tests.test_x), and no test folder is put on the import path, so that every
+# demo can have its own experiment.py, support/ and test helpers. Tests import a demo's code by its
+# full name (demos.<demo>.experiment).
+addopts = ["--import-mode=importlib"]
+pythonpath = ["."]
+consider_namespace_packages = true
+
+[tool.pyright]
+include = ["bridge"]
+pythonVersion = "3.12"
+venvPath = "."
+venv = ".venv"
+typeCheckingMode = "standard"
