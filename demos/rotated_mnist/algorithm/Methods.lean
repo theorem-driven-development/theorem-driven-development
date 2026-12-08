@@ -9,9 +9,8 @@ four. Either way it gives four orientations per output channel. PyTorch does eve
 between and after the two layers.
 
 A stack of maps is indexed by channel, orientation, row and column.
-Currently implemented: an ordinary convolution, in which every output map has
-its own 3 × 3 filter for every input map, and nothing ties the four orientations
-together.
+The layer learns the filters for output orientation zero. At each other
+orientation it rotates the same filters and shifts their input orientations.
 -/
 
 namespace RotatedMNIST
@@ -25,10 +24,9 @@ to maps of side `n` with four orientations per channel. -/
 abbrev Layer (𝕜 : Type) (inOrientations inChannels outChannels : Nat) :=
   (n : Nat) → Maps 𝕜 inChannels inOrientations (n + 2) → Maps 𝕜 outChannels 4 n
 
-/-- The number of weights: a 3 × 3 filter for every pair of an output map and an
-input map. -/
+/-- One 3 × 3 filter per output channel and input map, shared across output orientations. -/
 abbrev params (inOrientations inChannels outChannels : Nat) : Nat :=
-  4 * outChannels * (inChannels * inOrientations) * 9
+  outChannels * inChannels * inOrientations * 9
 
 /-- The operations on a flat buffer of scalars used by the layer. -/
 structure Storage (𝕜 B : Type) where
@@ -78,27 +76,48 @@ abbrev patch (w x : B) (kernel pixel stride : Nat) : 𝕜 :=
     + dot s 3 w x (kernel + 3) (pixel + stride)
     + dot s 3 w x (kernel + 6) (pixel + 2 * stride)
 
-/-- The layer: an ordinary 3 × 3 convolution without padding, with its own filter
-for every pair of an output map and an input map. -/
+/-- Rotate an offset in a 3 × 3 filter to output orientation `t`. -/
+abbrev rotateOffset (t : Nat) (a b : Fin 3) : Fin 3 × Fin 3 :=
+  match t with
+  | 0 => (a, b)
+  | 1 => (b.rev, a)
+  | 2 => (a.rev, b.rev)
+  | _ => (b, a.rev)
+
+/-- Rotate a relative input orientation by `t` quarter turns. -/
+abbrev rotateOrientation {inOrientations : Nat} (t : Nat) (o : Fin inOrientations) :
+    Fin inOrientations :=
+  ⟨(o.val + t) % inOrientations, Nat.mod_lt _ (by have := o.isLt; omega)⟩
+
+/-- Start of the filter for output channel `d`, input channel `c` and input orientation `o`. -/
+abbrev kernelStart (inChannels inOrientations d c o : Nat) :=
+  ((d * inChannels + c) * inOrientations + o) * 9
+
+/-- Convolve with the same filters in each of the four orientations. -/
 abbrev forward (inOrientations inChannels outChannels : Nat) (w : B) :
     Layer 𝕜 inOrientations inChannels outChannels :=
   fun _ x d t i j =>
     sum inChannels fun c => sum inOrientations fun o =>
-      let kernel := (((d.val * 4 + t.val) * inChannels + c.val) * inOrientations + o.val) * 9
+      let kernel := kernelStart inChannels inOrientations d.val c.val o.val
       if h : kernel + 9 ≤ s.size w then
         sum 3 fun a => sum 3 fun b =>
+          let (u, v) := rotateOffset t.val a b
           let weight := s.read w (kernel + 3 * a.val + b.val) (by omega)
-          weight * x c o ⟨i.val + a.val, by omega⟩ ⟨j.val + b.val, by omega⟩
+          weight * x c (rotateOrientation t.val o) ⟨i.val + u.val, by omega⟩ ⟨j.val + v.val, by omega⟩
       else panic! "convolution kernel extends past end of buffer"
 
-/-- Weight gradient from the input and the upstream output gradient `g`.
-Each kernel coefficient is used at every output position. -/
+/-- Accumulate the correlations for all four uses of a reference weight. -/
 abbrev backwardWeights (inOrientations inChannels outChannels n : Nat) (_w x g : B) : B :=
   let planes := inChannels * inOrientations
-  maps s (4 * outChannels * planes) 3 fun pair a b =>
-    let o := pair / planes
-    let c := pair % planes
-    sum n fun i => dot s n g x (index n o i.val 0) (index (n + 2) c (i.val + a) b)
+  maps s (outChannels * planes) 3 fun pair a b =>
+    let d := pair / planes
+    let c := (pair / inOrientations) % inChannels
+    let o := pair % inOrientations
+    sum 4 fun t =>
+      let (u, v) := rotateOffset t.val (Fin.ofNat 3 a) (Fin.ofNat 3 b)
+      let plane := c * inOrientations + (o + t.val) % inOrientations
+      sum n fun i =>
+        dot s n g x (index n (4 * d + t.val) i.val 0) (index (n + 2) plane (i.val + u.val) v.val)
 
 /-- Input gradient from the weights and the upstream output gradient `g`.
 Reverse each gradient plane and pad it by two zeros on each edge so we can
@@ -112,9 +131,18 @@ abbrev backwardInput (inOrientations inChannels outChannels n : Nat) (w _x g : B
       let k := index n o (n + 1 - i) (n + 1 - j)
       if h : k < s.size g then s.read g k h else panic! "output gradient index out of bounds"
     else 0
+  -- For the transpose convolution, lay out each oriented kernel in physical order once.
+  let dense := maps s (4 * outChannels * planes) 3 fun pair u v =>
+    let outPlane := pair / planes
+    let inv := (4 - outPlane % 4) % 4
+    let c := (pair / inOrientations) % inChannels
+    let o := (pair % inOrientations + inv) % inOrientations
+    let (a, b) := rotateOffset inv (Fin.ofNat 3 u) (Fin.ofNat 3 v)
+    let k := kernelStart inChannels inOrientations (outPlane / 4) c o + 3 * a.val + b.val
+    if h : k < s.size w then s.read w k h else panic! "kernel index out of bounds"
   maps s planes side fun c i j =>
     sum (4 * outChannels) fun o =>
-      patch s w padded ((o.val * planes + c) * 9)
+      patch s dense padded ((o.val * planes + c) * 9)
         (index paddedSide o.val (n + 1 - i) (n + 1 - j)) paddedSide
 
 end RotatedMNIST
