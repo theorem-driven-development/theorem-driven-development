@@ -9,10 +9,6 @@ predicts the class probabilities of every test point. The sampler draws the labe
 of the `K` test points from random numbers drawn in advance, calling the model as it
 goes.
 
-Currently implemented: sequential sampling. For each test point in turn, one call of
-the model, about the labels drawn so far, and the point's label read from the
-model's prediction at its random number. That is `K` calls, one after the other.
-
 The sampler never runs the model. It is written for any monad `m`, with the model as
 an argument `ask`: one call answers a list of prefixes with the model's prediction
 for every test point given each of them. `Export.lean` runs the sampler with `IO`,
@@ -41,17 +37,51 @@ interval ends at or before `x`. -/
 def inverseCDF (p : List 𝕜) (x : 𝕜) : Nat :=
   ((List.range (p.length - 1)).filter fun c => ¬ x < upTo p c).length
 
-/-- **Sequential sampling**: the labels of the test points, from their random numbers
-`noise` (`noise[k]` holds the `draws` numbers of test point `k`), asking the model
-through `ask`. The `settings` come from the notebook's method cell; sequential
-sampling has none. -/
-def sample {m : Type → Type} [Monad m] (ask : List (List Nat) → m (List (List (List 𝕜))))
-    (_settings : List Nat) (noise : List (List 𝕜)) : m (List Nat) :=
-  (List.range noise.length).foldlM (init := []) fun labels k => do
-    -- One call of the model, about the labels drawn so far.
-    let answers ← ask [labels]
-    -- The prediction for point `k` given those labels, read at its random number.
-    let prediction := (answers.headD []).getD k []
-    pure (labels ++ [inverseCDF prediction ((noise.getD k []).headD 0)])
+abbrev Predictions (α : Type) := List (List α)
+abbrev Cache (α : Type) := List (List Nat × Predictions α)
+
+/-- Extend the labels along a draft path, using the previous model predictions and
+the same uniform draw that will be used to verify each label. -/
+def draft (noise prev : List (List 𝕜)) (labels : List Nat) : List Nat → List (List Nat)
+  | [] => []
+  | k :: ks =>
+    let c := inverseCDF (prev.getD k []) ((noise.getD k []).headD 0)
+    let ys := labels ++ [c]
+    ys :: draft noise prev ys ks
+
+/-- Always request the current labels, followed by up to 31 speculative extensions.
+Leave at least one unlabelled point for every requested context. -/
+def proposals (width : Nat) (noise prev : List (List 𝕜)) (labels : List Nat) (k : Nat) :=
+  let n := min (min 31 (width - 1)) (noise.length - (k + 1))
+  if prev.isEmpty then [] else draft noise prev labels (List.range' k n)
+
+def cacheHit (labels : List Nat) : Cache 𝕜 → Option (Predictions 𝕜 × Cache 𝕜)
+  | [] => none
+  | (ys, table) :: rest => if ys == labels then some (table, rest) else none
+
+/-- Use the next cached table if its context matches. On a miss, refresh the
+entire batch, pairing each future table with the labels used to request it. -/
+def fetch {m : Type → Type} [Monad m] (ask : List (List Nat) → m (List (Predictions 𝕜)))
+    (width : Nat) (noise prev : Predictions 𝕜) (labels : List Nat) (k : Nat)
+    (cache : Cache 𝕜) : m (Predictions 𝕜 × Cache 𝕜) := do
+  if let some hit := cacheHit labels cache then return hit
+  let more := proposals width noise prev labels k
+  let tables ← ask (labels :: more)
+  return (tables.headD [], more.zip tables.tail)
+
+/-- Visit the points in order. The last table used supplies the next draft on
+a cache miss. Only a table for the exact current context supplies a final label. -/
+def sampleFrom {m : Type → Type} [Monad m] (ask : List (List Nat) → m (List (Predictions 𝕜)))
+    (width : Nat) (noise : Predictions 𝕜) :
+    List Nat → List Nat → Predictions 𝕜 → Cache 𝕜 → m (List Nat)
+  | [], labels, _, _ => pure labels
+  | k :: ks, labels, prev, cache => do
+    let (table, rest) ← fetch ask width noise prev labels k cache
+    let c := inverseCDF (table.getD k []) ((noise.getD k []).headD 0)
+    sampleFrom ask width noise ks (labels ++ [c]) table rest
+
+def sample {m : Type → Type} [Monad m] (ask : List (List Nat) → m (List (Predictions 𝕜)))
+    (settings : List Nat) (noise : Predictions 𝕜) : m (List Nat) :=
+  sampleFrom ask (settings.headD 12) noise (List.range noise.length) [] [] []
 
 end JointSampling
