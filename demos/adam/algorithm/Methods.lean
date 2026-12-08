@@ -3,8 +3,8 @@ import Bridge
 /-!
 # The optimiser
 
-Adam (Kingma & Ba, 2015, Algorithm 1), with the step-size and momentum
-schedules of their §4, and each step projected onto a box.
+Projected AMSGrad with a running maximum of the bias-corrected second
+moment, and Adam's step-size and momentum schedules.
 
 The code is generic in its number type `𝕜`: `Export.lean` runs it with `Float`,
 and `Spec.lean` makes its claim about it with `ℝ`.
@@ -21,7 +21,7 @@ structure Hyper (𝕜 : Type) where
   α : 𝕜
   /-- The momentum decay: step `t` uses `β₁ · λ^(t-1)`. -/
   β₁ : 𝕜
-  /-- The decay of the average of squared gradients. -/
+  /-- The geometric weight for older squared gradients. -/
   β₂ : 𝕜
   /-- Added to the denominator. -/
   ε : 𝕜
@@ -32,8 +32,12 @@ structure Hyper (𝕜 : Type) where
 structure State (𝕜 : Type) (d : Nat) where
   /-- The running average of the gradients. -/
   m : Vector 𝕜 d
-  /-- The running average of the squared gradients. -/
+  /-- The bias-corrected average of the squared gradients. -/
   v : Vector 𝕜 d
+  /-- The running maximum of the bias-corrected averages. -/
+  vMax : Vector 𝕜 d
+  /-- The reciprocal of the total weight of the second-moment average. -/
+  fresh : 𝕜
   /-- The number of steps taken so far. -/
   t : Nat
 
@@ -48,15 +52,14 @@ def Hyper.ofList : List 𝕜 → Option (Hyper 𝕜 × List 𝕜)
   | α :: β₁ :: β₂ :: ε :: decay :: rest => some (⟨α, β₁, β₂, ε, decay⟩, rest)
   | _ => none
 
-/-- The hyperparameters the optimiser is claimed to work for: those of
-Kingma & Ba (2015), Theorem 4.1. -/
+/-- Positive step and stabiliser, momentum in [0, 1), momentum decay in [0, 1], and nonnegative second-moment weights. -/
 abbrev Valid (h : Hyper 𝕜) : Prop :=
-  0 < h.α ∧ 0 ≤ h.β₁ ∧ h.β₁ < 1 ∧ 0 < h.β₂ ∧ h.β₂ < 1 ∧
-    pow h.β₁ 2 / sqrt h.β₂ < 1 ∧ 0 < h.decay ∧ h.decay < 1 ∧ 0 < h.ε
+  0 < h.α ∧ 0 ≤ h.β₁ ∧ h.β₁ < 1 ∧ 0 ≤ h.β₂ ∧
+    0 ≤ h.decay ∧ h.decay ≤ 1 ∧ 0 < h.ε
 
 /-- Initialise optimiser state. -/
 def init (d : Nat) : State 𝕜 d :=
-  ⟨Vector.replicate d 0, Vector.replicate d 0, 0⟩
+  ⟨Vector.replicate d 0, Vector.replicate d 0, Vector.replicate d 0, 1, 0⟩
 
 /-- `y` moved into `[-D, D]`. -/
 def clamp (D y : 𝕜) : 𝕜 :=
@@ -67,21 +70,17 @@ at `x`: the next state, and the next parameters. -/
 def step {d : Nat} (D : 𝕜) (h : Hyper 𝕜) (s : State 𝕜 d) (x g : Vector 𝕜 d) :
     State 𝕜 d × Vector 𝕜 d :=
   let t := s.t + 1
-  -- The momentum decay shrinks geometrically.
+  -- The momentum coefficient follows a geometric schedule.
   let b₁ := h.β₁ * pow h.decay (t - 1)
-  -- The running averages.
-  let m := Vector.ofFn fun i => b₁ * s.m[i] + (1 - b₁) * g[i]
-  let v := Vector.ofFn fun i => h.β₂ * s.v[i] + (1 - h.β₂) * (g[i] * g[i])
-  -- `m` and `v` start at 0, so early averages are too small; dividing by these
-  -- corrects that.
+  let m := Vector.ofFn fun i => b₁ * s.m.get i + (1 - b₁) * g.get i
+  -- The total weight satisfies wₜ = 1 + β₂ · wₜ₋₁. Update its reciprocal directly.
+  let fresh := if s.t = 0 then 1 else s.fresh / (s.fresh + h.β₂)
+  let v := Vector.ofFn fun i => (1 - fresh) * s.v.get i + fresh * (g.get i * g.get i)
+  let vMax := Vector.ofFn fun i => max (s.vMax.get i) (v.get i)
   let c₁ := 1 - pow h.β₁ t
-  let c₂ := 1 - pow h.β₂ t
-  -- The step size shrinks over time.
-  let αₜ := h.α / sqrt (t : 𝕜)
-  -- Step against the momentum, divided by the root mean square gradient, and
-  -- clamp back into the box.
   let x' := Vector.ofFn fun i =>
-    clamp D (x[i] - αₜ * (m[i] / c₁) / (sqrt (v[i] / c₂) + h.ε))
-  (⟨m, v, t⟩, x')
+    let metric := sqrt (t : 𝕜) * c₁ * (sqrt (vMax.get i) + h.ε)
+    clamp D (x.get i - h.α * m.get i / metric)
+  (⟨m, v, vMax, fresh, t⟩, x')
 
 end Adam
