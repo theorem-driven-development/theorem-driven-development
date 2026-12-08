@@ -3,9 +3,8 @@ import Bridge
 /-!
 # The gradient estimator
 
-Currently implemented: Biased forward gradient (Levi et al., 2026, §7):
-instead of the exact gradient, each step uses only the derivative of the
-objective along a guide, a cheap guess of the gradient.
+The guide captures the part of the gradient along its direction. The method uses
+a random sign vector to estimate the remaining part without bias.
 
 The method never samples: it says how many coins it needs, and receives their
 results as an argument. `Export.lean` flips them, and `Spec.lean` makes its claim
@@ -39,9 +38,8 @@ def Hyper.ofList : List 𝕜 → Option (Hyper 𝕜 × List 𝕜)
   | α :: rest => some (⟨α⟩, rest)
   | _ => none
 
-/-- The hyperparameters the method is claimed to work for. -/
-abbrev Valid (h : Hyper 𝕜) : Prop :=
-  0 < h.α
+/-- The estimate is unbiased for every step size. -/
+abbrev Valid (_h : Hyper 𝕜) : Prop := True
 
 /-- Initialise the method's state. -/
 def init (d : Nat) : State 𝕜 d :=
@@ -55,29 +53,43 @@ def dot {d : Nat} (x y : Vector 𝕜 d) : 𝕜 :=
 def ratio (a b : 𝕜) : 𝕜 :=
   if b == 0 then 0 else a / b
 
-/-- How many coin flips one step uses, in dimension `d`. -/
-abbrev coins (_d : Nat) : Nat :=
-  0
+/-- `1` for heads and `-1` for tails. -/
+def signOf (b : Bool) : 𝕜 :=
+  if b then 1 else -1
 
-/-- How many derivatives of the objective one step uses. -/
+/-- How many coin flips one step uses, in dimension `d`: one for each entry of the
+random tangent. -/
+abbrev coins (d : Nat) : Nat :=
+  d
+
+/-- How many derivatives of the objective one step uses: along the guide and along
+the random tangent. -/
 abbrev directions : Nat :=
-  1
+  2
+
+/-- The random tangent: `+1` or `-1` in each entry, by the coin flips. -/
+def randomTangent {d : Nat} (flips : Vector Bool d) : Vector 𝕜 d :=
+  Vector.ofFn fun j => signOf flips[j]
 
 /-- The directions along which the step needs the derivative of the objective,
-at parameters `x` with guide `m` and the results of the coin flips. -/
+at parameters `x` with guide `m` and the results of the coin flips: the guide,
+then the random tangent. -/
 def tangents {d : Nat} (_h : Hyper 𝕜) (_s : State 𝕜 d) (_x m : Vector 𝕜 d)
-    (_flips : Vector Bool (coins d)) : Vector (Vector 𝕜 d) directions :=
-  #v[m]
+    (flips : Vector Bool (coins d)) : Vector (Vector 𝕜 d) directions :=
+  #v[m, randomTangent flips]
 
 /-- One step from parameters `x`, with guide `m`, the same coin flips, and the
 derivatives `ds` of the objective along the `tangents`: the next state, and the
 next parameters. -/
 def step {d : Nat} (h : Hyper 𝕜) (s : State 𝕜 d) (x m : Vector 𝕜 d)
-    (_flips : Vector Bool (coins d)) (ds : Vector 𝕜 directions) :
+    (flips : Vector Bool (coins d)) (ds : Vector 𝕜 directions) :
     State 𝕜 d × Vector 𝕜 d :=
-  -- How much of the gradient lies along the guide: `(∇f(x) · m) / (m · m)`.
-  let c := ratio ds[0] (dot m m)
-  -- Step against the guide, scaled by that amount.
-  (⟨s.t + 1⟩, Vector.ofFn fun i => x[i] - h.α * (c * m[i]))
+  let v : Vector 𝕜 d := randomTangent flips
+  -- How much of the gradient lies along the guide: `β = (∇f(x) · m) / (m · m)`.
+  let β := ratio ds[0] (dot m m)
+  -- The derivative along `v` of the rest of the gradient: `(∇f(x) − β m) · v`.
+  let r := ds[1] - β * dot m v
+  -- Step against the estimate `β m + r v`, whose average over the coins is `∇f(x)`.
+  (⟨s.t + 1⟩, Vector.ofFn fun i => x[i] - h.α * (β * m[i] + r * v[i]))
 
 end ForwardGradient
