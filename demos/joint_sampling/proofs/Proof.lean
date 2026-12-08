@@ -7,16 +7,11 @@ import Mathlib.Probability.ProductMeasure
 /-!
 # The proof
 
-`proof` proves `Spec` of `Spec.lean` for sequential sampling, in two parts: the labels
-have the model's joint distribution (`exact`), and a joint sample takes exactly `K`
-calls (`calls_le`).
-
-1. Reading a label from a uniform random number by the inverse CDF gives class `c` with
-   probability `p c`.
-2. Labelling the points one after the other, each from its own random numbers and a
-   state fixed by the points before it, gives the product of the laws of the steps.
-3. Sequential sampling labels the points one after the other, each by 1, so its labels
-   have the model's joint distribution. It makes one call per test point.
+The cache records the context of each batched model prediction. A label is
+committed only using a table for the labels already committed. Thus the sampler
+agrees pointwise with the sequential inverse-CDF process, whose law is the
+product of the model's conditional probabilities. Each point triggers at most
+one cache refresh.
 -/
 
 /-! ## 1. Reading a label by the inverse CDF
@@ -386,7 +381,7 @@ end Process
 
 end JointSampling
 
-/-! ## 3. Sequential sampling
+/-! ## 3. The batched sampler and its sequential law
 
 `sample` (in `Methods.lean`) labels the test points in order. Point `k` reads its label
 from the model's prediction given the labels before it, at its first random number, by
@@ -394,7 +389,7 @@ the inverse CDF (`seqDecide`). So the label has the model's prediction as its la
 (`seqDecide_law`, from section 1). The code is the point process of section 2 with this
 step (`run_eq`), and the random numbers, grouped by point, are independent across
 points (`measurePreserving_byPoint`), so section 2 gives the joint distribution
-(`exact`). Each point makes one call of the model (`calls_le`).
+(`exact`). Each point makes at most one call of the model (`calls_le`).
 -/
 
 namespace JointSampling
@@ -504,15 +499,75 @@ def seqStep (K : ℕ) (q : Model C) (noise : List (List ℝ)) (labels : List ℕ
     List ℕ :=
   labels ++ [inverseCDF (((answer K q [labels]).headD []).getD k []) ((noise.getD k []).headD 0)]
 
-theorem foldlM_id {α β : Type} (f : β → α → β) :
-    ∀ (l : List α) (b : β), Id.run (l.foldlM (fun b a => (pure (f b a) : Id β)) b) = l.foldl f b
-  | [], _ => rfl
-  | a :: l, b => foldlM_id f l (f b a)
+/-- Prediction table returned for a given context. -/
+private def modelTable (K : ℕ) (q : Model C) (ys : List ℕ) : Predictions ℝ :=
+  (List.range K).map fun k => List.ofFn (q ys k)
 
-/-- The code, read with `Id`, folds `seqStep` over the points. -/
+private def CacheOK (K : ℕ) (q : Model C) (cache : Cache ℝ) : Prop :=
+  ∀ ys table, (ys, table) ∈ cache → table = modelTable K q ys
+
+private theorem fresh_ok (K : ℕ) (q : Model C) (ps : List (List ℕ)) :
+    CacheOK K q (ps.zip (answer K q ps)) := by
+  induction ps with
+  | nil => simp [CacheOK]
+  | cons p ps ih =>
+    intro ys table hm
+    change (ys, table) ∈ (p, modelTable K q p) :: ps.zip (answer K q ps) at hm
+    rcases List.mem_cons.mp hm with he | he
+    · cases he
+      rfl
+    · exact ih _ _ he
+
+private theorem hit_ok {q : Model C} {cache : Cache ℝ} {ys : List ℕ}
+    {hit : Predictions ℝ × Cache ℝ} (hc : CacheOK K q cache)
+    (hh : cacheHit ys cache = some hit) :
+    hit.1 = modelTable K q ys ∧ CacheOK K q hit.2 := by
+  cases cache with
+  | nil => simp [cacheHit] at hh
+  | cons entry rest =>
+    rcases entry with ⟨p, table⟩
+    by_cases he : p = ys
+    · subst p
+      simp [cacheHit] at hh
+      subst hit
+      exact ⟨hc _ _ (by simp), fun _ _ hm => hc _ _ (List.mem_cons_of_mem _ hm)⟩
+    · simp [cacheHit, he] at hh
+
+private abbrev plainAsk (K : ℕ) (q : Model C) (ps : List (List ℕ)) :
+    Id (List (Predictions ℝ)) := pure (answer K q ps)
+
+private theorem fetch_ok (q : Model C) (width : ℕ) (noise prev : Predictions ℝ)
+    (ys : List ℕ) (k : ℕ) (cache : Cache ℝ) (hc : CacheOK K q cache) :
+    let hit := Id.run (fetch (plainAsk K q) width noise prev ys k cache)
+    hit.1 = modelTable K q ys ∧ CacheOK K q hit.2 := by
+  cases hh : cacheHit ys cache with
+  | none =>
+    simp only [fetch, hh]
+    exact ⟨rfl, fresh_ok K q _⟩
+  | some hit =>
+    simp only [fetch, hh]
+    exact hit_ok hc hh
+
+private theorem sampleFrom_fold (q : Model C) (width : ℕ) (noise : Predictions ℝ)
+    (ks ys : List ℕ) (prev : Predictions ℝ) (cache : Cache ℝ) (hc : CacheOK K q cache) :
+    Id.run (sampleFrom (plainAsk K q) width noise ks ys prev cache) =
+      ks.foldl (seqStep K q noise) ys := by
+  induction ks generalizing ys prev cache with
+  | nil => rfl
+  | cons k ks ih =>
+    let hit := Id.run (fetch (plainAsk K q) width noise prev ys k cache)
+    obtain ⟨ht, hr⟩ := fetch_ok q width noise prev ys k cache hc
+    change hit.1 = modelTable K q ys at ht
+    change Id.run (sampleFrom _ _ _ ks
+      (ys ++ [inverseCDF (hit.1.getD k []) ((noise.getD k []).headD 0)]) hit.1 hit.2) = _
+    rw [ih _ _ _ hr]
+    rw [ht]
+    rfl
+
+/-- The verified labels coincide pointwise with the sequential fold. -/
 theorem run_eq_foldl (q : Model C) (settings : List ℕ) (u : Fin K × Fin draws → ℝ) :
     run K q settings u = (List.range (noiseList u).length).foldl (seqStep K q (noiseList u)) [] :=
-  foldlM_id _ _ _
+  sampleFrom_fold q _ _ _ _ _ _ (by simp [CacheOK])
 
 /-- Folding `seqStep` over the points `s, s + 1, …` is the point process, when the first
 random number of point `k` is `w k`. -/
@@ -577,34 +632,27 @@ theorem exact (q : Model C) (hq : q.Valid) (settings : List ℕ) (y : Fin K → 
 abbrev countingAsk (K : ℕ) (q : Model C) : List (List ℕ) → StateM ℕ (List (List (List ℝ))) :=
   fun prefixes => do modify (· + 1); pure (answer K q prefixes)
 
-/-- One point of the code, counting its calls. -/
-abbrev countStep (K : ℕ) (q : Model C) (noise : List (List ℝ)) :
-    List ℕ → ℕ → StateM ℕ (List ℕ) := fun labels k => do
-  let answers ← countingAsk K q [labels]
-  let prediction := (answers.headD []).getD k []
-  pure (labels ++ [inverseCDF prediction ((noise.getD k []).headD 0)])
+private theorem sampleFrom_calls (K : ℕ) (q : Model C) (width : ℕ) (noise : Predictions ℝ)
+    (ks ys : List ℕ) (prev : Predictions ℝ) (cache : Cache ℝ) (c : ℕ) :
+    ((sampleFrom (countingAsk K q) width noise ks ys prev cache).run c).2 ≤ c + ks.length := by
+  induction ks generalizing ys prev cache c with
+  | nil => exact Nat.le_refl _
+  | cons k ks ih =>
+    cases hh : cacheHit ys cache with
+    | none =>
+      simp only [sampleFrom, fetch, hh, List.length_cons]
+      exact (ih _ _ _ (c + 1)).trans (by omega)
+    | some hit =>
+      simp only [sampleFrom, fetch, hh, List.length_cons]
+      exact (ih _ _ _ c).trans (by omega)
 
-theorem countStep_bind {β : Type} (K : ℕ) (q : Model C) (noise : List (List ℝ))
-    (labels : List ℕ) (k : ℕ) (g : List ℕ → StateM ℕ β) (c : ℕ) :
-    (countStep K q noise labels k >>= g).run c = (g (seqStep K q noise labels k)).run (c + 1) :=
-  rfl
-
-/-- Each point makes one call. -/
-theorem foldlM_calls (K : ℕ) (q : Model C) (noise : List (List ℝ)) :
-    ∀ (l : List ℕ) (labels : List ℕ) (c : ℕ),
-      (Id.run ((l.foldlM (countStep K q noise) labels).run c)).2 = c + l.length
-  | [], _, _ => rfl
-  | k :: l, labels, c => by
-    rw [List.foldlM_cons, countStep_bind, foldlM_calls K q noise l]
-    simp only [List.length_cons]
-    omega
-
-/-- **A joint sample takes exactly `K` calls**, so at most `K`. -/
+/-- A cache miss makes one call and a hit makes none. -/
 theorem calls_le (K : ℕ) (q : Model C) (settings : List ℕ) (u : Fin K × Fin draws → ℝ) :
-    calls K q settings u ≤ K :=
-  calc calls K q settings u = 0 + (List.range (noiseList u).length).length :=
-        foldlM_calls K q (noiseList u) (List.range (noiseList u).length) [] 0
-    _ ≤ K := by simp [noiseList]
+    calls K q settings u ≤ K := by
+  calc
+    _ ≤ 0 + (List.range (noiseList u).length).length :=
+      sampleFrom_calls K q _ _ _ [] [] [] 0
+    _ = K := by simp [noiseList]
 
 end
 
